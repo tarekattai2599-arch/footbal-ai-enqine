@@ -1353,7 +1353,8 @@ def backtest(df, xi, n_test, wx, chunks=3):
 
 
 # ======================= CALIBRATION: make the confidence honest =======================
-CAL_DEF = {"w_elo": 0.20, "temp": 1.0, "pa": 0.0, "pb": 1.0, "ba": 0.0, "bb": 1.0, "w_slow": 0.0}
+CAL_DEF = {"w_elo": 0.20, "temp": 1.0, "pa": 0.0, "pb": 1.0, "ba": 0.0, "bb": 1.0, "w_slow": 0.0,
+           "gamma": 0.0, "beta": 0.0}
 
 
 def _temp(p, T):
@@ -1371,6 +1372,43 @@ def _platt(p, a, b):
     return 1 / (1 + np.exp(-(a + b * _logit(np.asarray(p, dtype=float)))))
 
 
+def rest_series(df):
+    """Days since each team's previous match, for the home and the away team of every row (NaN for a first match)."""
+    last = {}
+    rh, ra = np.full(len(df), np.nan), np.full(len(df), np.nan)
+    for i, (h, a, d) in enumerate(zip(df.HomeTeam.values, df.AwayTeam.values, df.Date.values)):
+        if h in last:
+            rh[i] = (d - last[h]) / np.timedelta64(1, "D")
+        if a in last:
+            ra[i] = (d - last[a]) / np.timedelta64(1, "D")
+        last[h] = d
+        last[a] = d
+    return rh, ra
+
+
+def _rest_feat(rh, ra):
+    """Rest advantage of the home team, -1..1 (days beyond a week count the same; unknown = 0)."""
+    rh, ra = np.asarray(rh, dtype=float), np.asarray(ra, dtype=float)
+    d = np.minimum(rh, 7.0) - np.minimum(ra, 7.0)
+    return np.clip(np.nan_to_num(d, nan=0.0), -4.0, 4.0) / 4.0
+
+
+def _apply_rest(P, r, gamma):
+    P = np.asarray(P, dtype=float)
+    if gamma == 0:
+        return P
+    r = np.asarray(r, dtype=float)
+    z = np.stack([gamma * r, np.zeros_like(r), -gamma * r], axis=-1)
+    out = np.clip(P, 1e-9, None) * np.exp(z)
+    return out / out.sum(axis=-1, keepdims=True)
+
+
+def _geo(P, M, beta):
+    """Geometric blend of the model with the market: P^(1-beta) * M^beta, normalised."""
+    out = np.clip(np.asarray(P, dtype=float), 1e-9, None) ** (1 - beta) * np.clip(np.asarray(M, dtype=float), 1e-9, None) ** beta
+    return out / out.sum(axis=-1, keepdims=True)
+
+
 def _ll3(P, y):
     return float(-np.mean(np.log(np.clip(P[np.arange(len(y)), y], 1e-9, None))))
 
@@ -1384,7 +1422,8 @@ def wf_collect(df, xi, wx, n_test=300, chunks=3):
     """Walk-forward forecasts (model refitted on the past only) for the most recent matches of a league."""
     n_test = min(n_test, len(df) // 3)
     elo_tbl = elo_walk(df, n_test)
-    o = {k: [] for k in ("dc", "dc2", "elo", "y", "over", "ov", "btts", "bt")}
+    o = {k: [] for k in ("dc", "dc2", "elo", "y", "over", "ov", "btts", "bt", "mkt", "rest")}
+    rh_, ra_ = rest_series(df)
     for s_ in np.array_split(np.arange(len(df) - n_test, len(df)), chunks):
         md = fit_dc(df.iloc[:s_[0]], xi, wx)
         md2 = fit_dc(df.iloc[:s_[0]], xi / 2.5, wx)
@@ -1400,6 +1439,9 @@ def wf_collect(df, xi, wx, n_test=300, chunks=3):
             o["dc2"].append(outcome_probs(score_matrix(l2, u2, md2["rho"])))
             o["elo"].append(elo_tbl[k])
             o["y"].append(0 if r.FTHG > r.FTAG else (1 if r.FTHG == r.FTAG else 2))
+            mk_ = market_probs(r)
+            o["mkt"].append(list(mk_) if mk_ is not None else [np.nan, np.nan, np.nan])
+            o["rest"].append(float(_rest_feat(rh_[k], ra_[k])))
             o["over"].append(float(m[(ii + jj) > 2].sum()))
             o["ov"].append(int(r.FTHG + r.FTAG > 2))
             o["btts"].append(float(m[(ii > 0) & (jj > 0)].sum()))
@@ -1451,7 +1493,32 @@ def fit_calibration(W):
                     bb = (l2, float(a), float(bsl))
         if (b0 - bb[0]) * len(t) >= 4.0:
             res[key + "a"], res[key + "b"] = bb[1], bb[2]
-    P = final(res["w_elo"], res["temp"], res["w_slow"])
+    Pb = final(res["w_elo"], res["temp"], res["w_slow"])
+    rest_ = W.get("rest")
+    if rest_ is not None and len(rest_) == n:
+        l0 = _ll3(Pb, y)
+        bg = (l0, 0.0)
+        for g_ in (0.05, 0.10, 0.15, 0.20, 0.30):
+            lg_ = _ll3(_apply_rest(Pb, rest_, g_), y)
+            if lg_ < bg[0] - 1e-12:
+                bg = (lg_, g_)
+        if (l0 - bg[0]) * n >= 4.0:
+            res["gamma"] = bg[1]
+    P = _apply_rest(Pb, rest_, res["gamma"]) if (rest_ is not None and len(rest_) == n) else Pb
+    mk_ = W.get("mkt")
+    if mk_ is not None and len(mk_) == n:
+        okm = np.isfinite(mk_).all(axis=1)
+        if okm.sum() >= 100:
+            l0 = _ll3(P[okm], y[okm])
+            bb_ = (l0, 0.0)
+            for b_ in (0.2, 0.35, 0.5, 0.65, 0.8, 0.9):
+                lb_ = _ll3(_geo(P[okm], mk_[okm], b_), y[okm])
+                if lb_ < bb_[0] - 1e-12:
+                    bb_ = (lb_, b_)
+            res["mkt_n"] = int(okm.sum())
+            res["mkt_model_loss"], res["mkt_market_loss"] = l0, _ll3(mk_[okm], y[okm])
+            if (l0 - bb_[0]) * okm.sum() >= 4.0:
+                res["beta"] = bb_[1]
     top, hit = P.max(1), (P.argmax(1) == y)
     rel = []
     edges = [0, 0.40, 0.50, 0.60, 0.70, 1.01]
@@ -1463,7 +1530,9 @@ def fit_calibration(W):
                         "Really happened %": round(float(hit[sel].mean()) * 100, 1)})
     k = max(1, n // 3)
     order = np.argsort(-top)
-    info = {"rel": rel, "all_acc": round(float(hit.mean()) * 100, 1), "n": int(n),
+    info = {"rel": rel, "gamma": res["gamma"], "beta": res["beta"], "mkt_n": res.get("mkt_n", 0),
+            "mkt_model_loss": res.get("mkt_model_loss"), "mkt_market_loss": res.get("mkt_market_loss"),
+            "all_acc": round(float(hit.mean()) * 100, 1), "n": int(n),
             "top_acc": round(float(hit[order[:k]].mean()) * 100, 1), "top_n": int(k),
             "top_min": round(float(top[order[k - 1]]) * 100, 1)}
     return res, info
@@ -1488,6 +1557,7 @@ def run_calibration(lg, b, half_life, wx_user):
             (lg, res["w_elo"], res["temp"], res["pa"], res["pb"], res["ba"], res["bb"], res.get("loss"),
              res.get("base_loss"), res["n"], json.dumps(info) if info else None, dt.datetime.now().isoformat(),
              res["w_slow"]))
+    db_exec("UPDATE league_calib SET gamma=?, beta=? WHERE league=?", (res["gamma"], res["beta"], lg))
     return res, info
 
 
@@ -1533,6 +1603,15 @@ def render_reliability(lg, calib):
                 f"model confidence {info['top_min']}%+", delta_color="off")
     c[2].metric("Settings", f"Elo {calib['w_elo'] * 100:.0f}%", f"temperature {calib['temp']:.2f}", delta_color="off")
     st.dataframe(pd.DataFrame(info["rel"]), hide_index=True, use_container_width=True)
+    gm, bt = calib.get("gamma", 0.0), calib.get("beta", 0.0)
+    st.caption(LX(f"Learned from this league's history: rest-days effect {'ON (strength ' + format(gm, '.2f') + ')' if gm > 0 else 'not clear enough, not used'}; "
+                  f"market trust {'ON (' + format(bt * 100, '.0f') + '% weight)' if bt > 0 else 'not clear enough, not used'}. "
+                  + (f"On {info.get('mkt_n')} past matches with prices: model log loss {info['mkt_model_loss']:.3f} vs market {info['mkt_market_loss']:.3f} (lower is better)."
+                     if info.get("mkt_n") else "No historical prices for this league, so market trust could not be learned."),
+                  f"ما تعلّمه النموذج من تاريخ الدوري: تأثير أيام الراحة {'مفعّل (القوة ' + format(gm, '.2f') + ')' if gm > 0 else 'غير واضح فلم يُستخدم'}؛ "
+                  f"الثقة في السوق {'مفعّلة (وزن ' + format(bt * 100, '.0f') + '%)' if bt > 0 else 'غير واضحة فلم تُستخدم'}. "
+                  + (f"على {info.get('mkt_n')} مباراة سابقة بأسعارها: خطأ النموذج {info['mkt_model_loss']:.3f} مقابل السوق {info['mkt_market_loss']:.3f} (الأقل أفضل)."
+                     if info.get("mkt_n") else "لا توجد أسعار تاريخية لهذا الدوري فلم يمكن تعلّم الثقة في السوق.")))
     st.caption("Measured on this league's most recent matches, each forecast made without knowing the result. "
                "If 'Model said' and 'Really happened' are close, the percentages can be trusted. Rows with few matches are noisy.")
 
@@ -2369,6 +2448,31 @@ def espn_event_info(slug, event_id):
 
 
 # ---------- Understat (free): real expected goals (xG) for the top-5 leagues and Russia ----------
+def _us_dates(js):
+    """The match list from an Understat league response, whatever way it is wrapped."""
+    if isinstance(js, str):
+        try:
+            js = json.loads(js)
+        except ValueError:
+            return None
+    if isinstance(js, dict):
+        for k in ("dates", "matches", "fixtures"):
+            v = js.get(k)
+            if isinstance(v, str):
+                try:
+                    v = json.loads(v)
+                except ValueError:
+                    v = None
+            if isinstance(v, list):
+                return v
+        for k in ("data", "result", "league"):
+            if isinstance(js.get(k), (dict, str)):
+                r = _us_dates(js[k])
+                if r:
+                    return r
+    return None
+
+
 def load_understat(ucode, years):
     """Understat league pages as JSON. Returns (finished matches with xG, upcoming matches with their forecast)."""
     today = pd.Timestamp.today().normalize()
@@ -2378,7 +2482,7 @@ def load_understat(ucode, years):
         hdr = {**UA, "X-Requested-With": "XMLHttpRequest", "Referer": f"https://understat.com/league/{ucode}/{y}"}
         js = fetch_json(f"{UNDERSTAT_URL}/{ucode}/{y}", f"understat-{ucode}-{y}",
                         max_age_h=24 * 3650 if y < y0 else 6, headers=hdr)
-        ms = js.get("dates") if isinstance(js, dict) else None
+        ms = _us_dates(js)
         for m in ms or []:
             try:
                 d = pd.to_datetime(m["datetime"], errors="coerce")
@@ -2669,10 +2773,11 @@ def _con():
                 "loss REAL, base_loss REAL, tuned_at TEXT)")
     con.execute("CREATE TABLE IF NOT EXISTS league_calib(league TEXT PRIMARY KEY, w_elo REAL, temp REAL, pa REAL, "
                 "pb REAL, ba REAL, bb REAL, loss REAL, base_loss REAL, n INTEGER, rel TEXT, tuned_at TEXT)")
-    try:
-        con.execute("ALTER TABLE league_calib ADD COLUMN w_slow REAL DEFAULT 0")
-    except sqlite3.OperationalError:
-        pass
+    for _c in ("w_slow REAL DEFAULT 0", "gamma REAL DEFAULT 0", "beta REAL DEFAULT 0"):
+        try:
+            con.execute(f"ALTER TABLE league_calib ADD COLUMN {_c}")
+        except sqlite3.OperationalError:
+            pass
     con.execute("CREATE TABLE IF NOT EXISTS context(fixture_id INTEGER PRIMARY KEY, data TEXT, fetched TEXT)")
     con.execute("CREATE TABLE IF NOT EXISTS picks(fixture_id INTEGER, sel TEXT, p REAL, created TEXT, "
                 "PRIMARY KEY(fixture_id, sel))")
@@ -3284,7 +3389,7 @@ def sel_hit(sel, hg, ag):
                  "BTTS Yes": hg > 0 and ag > 0, "BTTS No": hg == 0 or ag == 0}[sel])
 
 
-def analyse_fixture(r, b, w_model=None, w_elo=0.0, ext=None, ctx=None, calib=None):
+def analyse_fixture(r, b, w_model=None, w_elo=0.0, ext=None, ctx=None, calib=None, learned=False):
     """Full output for one stored fixture: ensemble probabilities (Dixon-Coles + Elo sources + market),
     all markets, and the facts needed for the risk check. None if a team is unknown to the model."""
     model = b["model"]
@@ -3325,11 +3430,23 @@ def analyse_fixture(r, b, w_model=None, w_elo=0.0, ext=None, ctx=None, calib=Non
         final = (1 - w_use) * base_dc + w_use * np.mean(elo_list, axis=0)
     if calib and abs(calib["temp"] - 1.0) > 1e-9:
         final = _temp(final, calib["temp"])
+    g_ = float(calib.get("gamma", 0.0)) if calib else 0.0
+    if g_ > 0 and r.kickoff:
+        kd_ = pd.Timestamp(r.kickoff)
+        dd_ = b["df"]
+
+        def _rd(t):
+            last_ = dd_[(dd_.HomeTeam == t) | (dd_.AwayTeam == t)].Date.max()
+            return float((kd_ - last_).days) if pd.notna(last_) else np.nan
+        final = _apply_rest(final, _rest_feat(_rd(r.home), _rd(r.away)), g_)
     odds3 = [r.o1, r.ox, r.o2]
     if all(o is not None and pd.notna(o) and float(o) > 1 for o in odds3):
         inv = 1 / np.array(odds3, dtype=float)
         sources["Market"] = inv / inv.sum()
-        if w_model is not None and w_model < 1:
+        beta_ = float(calib.get("beta", 0.0)) if calib else 0.0
+        if learned and beta_ > 0:
+            final = _geo(final, sources["Market"], beta_)
+        elif w_model is not None and w_model < 1:
             final = w_model * final + (1 - w_model) * sources["Market"]
     final = final / final.sum()
     blended = not np.allclose(final, p_dc, atol=1e-9)
@@ -3701,6 +3818,11 @@ def ui_analysis(years, half_life, wx_user, fuse_on):
         w_elo = c[0].slider("Weight of the Elo sources %", 0, 60, 20, 5, key="an_elo") / 100
         use_ext = c[1].checkbox("Include ClubElo (free external ratings)", value=True, key="an_ext")
         w_model = c[2].slider("Weight of our model vs market odds % (only if odds exist)", 0, 100, 50, 5, key="an_w") / 100
+        use_learned = st.checkbox(LX("Use the weights learned from each league's history (market trust and rest days) "
+                                     "when the league is calibrated; the slider above is then ignored for those leagues",
+                                     "استخدم الأوزان التي تعلّمها النموذج من تاريخ كل دوري (الثقة في السوق وأيام الراحة) "
+                                     "عندما يكون الدوري معايَرًا؛ وسيُتجاهل الشريط أعلاه لتلك الدوريات"),
+                                  value=True, key="an_learned")
         st.caption("Sources combined: Dixon-Coles model + own Elo + ClubElo + market odds (when given). Odds are "
                    "optional; without them the first three are used. Check the Backtest page (Elo and Blend rows) "
                    "to see which weights work best for a league.")
@@ -3744,7 +3866,7 @@ def ui_analysis(years, half_life, wx_user, fuse_on):
             ext = clubelo_probs(r.league, r.home, r.away, bool(r.neutral), b["elo"]["d0"], b["elo"].get("hfa", 100.0)) if use_ext else None
             if r.league not in calibs:
                 calibs[r.league] = calib_load(r.league) if use_cal else None
-            f = analyse_fixture(r, b, w_model, w_elo, ext, ctx_load(r.id) if use_auto else None, calibs[r.league])
+            f = analyse_fixture(r, b, w_model, w_elo, ext, ctx_load(r.id) if use_auto else None, calibs[r.league], use_learned)
         (fxs if f else skipped).append(f if f else f"{r.home} vs {r.away} ({r.league})")
     if skipped:
         st.warning("Could not analyse: " + " | ".join(skipped))
@@ -4156,6 +4278,25 @@ def ui_data(years, half_life, wx_user, fuse_on):
                 raw, err = fetch_bytes(url, tries=1, timeout=15, headers=item[2] if len(item) > 2 else None)
                 rows.append({"Source": name, "Result": "OK" if raw else "FAILED", "Detail": err or f"{len(raw)//1024} KB",
                              "Seconds": round(time.time() - t0, 1)})
+            try:
+                y_ = pd.Timestamp.today().year if pd.Timestamp.today().month >= 7 else pd.Timestamp.today().year - 1
+                raw_us, err_us = fetch_bytes(f"{UNDERSTAT_URL}/EPL/{y_}", tries=1, timeout=15,
+                                             headers={**UA, "X-Requested-With": "XMLHttpRequest",
+                                                      "Referer": f"https://understat.com/league/EPL/{y_}"})
+                if raw_us:
+                    try:
+                        js_ = json.loads(raw_us.decode("utf-8", "ignore"))
+                        ms_ = _us_dates(js_)
+                        det = (f"keys={list(js_)[:6]}" if isinstance(js_, dict) else f"type={type(js_).__name__}") + \
+                              f"; matches found={len(ms_ or [])}; played={sum(1 for m in (ms_ or []) if m.get('isResult'))}"
+                    except ValueError:
+                        det = "not JSON: " + raw_us[:80].decode("utf-8", "ignore").replace("\n", " ")
+                else:
+                    det = err_us or "no data"
+                rows.append({"Source": "Understat (parsed)", "Result": "OK" if raw_us and "found=0" not in det else "FAILED",
+                             "Detail": det, "Seconds": 0.0})
+            except Exception as e:
+                rows.append({"Source": "Understat (parsed)", "Result": "FAILED", "Detail": f"{type(e).__name__}: {e}", "Seconds": 0.0})
             st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
             st.caption("A 404 for 'this season' is normal in the first weeks of a new season; the app then uses "
                        "the previous seasons. If everything FAILED, the problem is your internet / firewall / antivirus.")
