@@ -827,7 +827,7 @@ def apply_language_style():
         pass
 
 
-APP_VERSION = "v13"
+APP_VERSION = "v14"
 MAX_G = 8
 RIDGE = 0.05
 FD = "https://www.football-data.co.uk"
@@ -2786,7 +2786,7 @@ def _con():
         con.execute("DELETE FROM league_calib")
         con.execute("INSERT INTO app_flags VALUES('dc_intercept_v13')")
         con.commit()
-    for _c in ("verdict TEXT", "grade TEXT", "agree TEXT", "risk REAL"):
+    for _c in ("verdict TEXT", "grade TEXT", "agree TEXT", "risk REAL", "top3 INTEGER"):
         try:
             con.execute(f"ALTER TABLE picks ADD COLUMN {_c}")
         except sqlite3.OperationalError:
@@ -3906,6 +3906,7 @@ def ui_analysis(years, half_life, wx_user, fuse_on):
                   "الثقة % = احتمال الاختيار بعد خصم عقوبات الخطر، مطروحًا منها أي إفراط في الثقة أظهرته معايرة هذا "
                   "الدوري (و5 إذا انقسمت المصادر). التصنيف A = 80%+ مع اتفاق المصادر وبيانات كافية، B = 68%+، C = الباقي. "
                   "الركنيات المتوقعة: انظر تبويب الركنيات."))
+    render_top3(fxs, allowed)
     legs = top_legs(fxs, allowed, min_p, min_fair)
     for l in legs:
         l["risk"] = risk_report(fxs[l["fi"]], l)
@@ -4042,6 +4043,201 @@ def ui_analysis(years, half_life, wx_user, fuse_on):
         render_corners_board(f)
 
 
+# ======================= TOP-3 PICKS PER MATCH (v14) =======================
+SEL_FAMILY = {"1": "result", "X": "result", "2": "result", "1X": "result", "X2": "result", "12": "result",
+              "Over 1.5": "goals", "Over 2.5": "goals", "Under 2.5": "goals", "Under 3.5": "goals",
+              "BTTS Yes": "btts", "BTTS No": "btts"}
+
+
+def _sel_name(k):
+    return LX(k, _fmt_opt(k))
+
+
+def _base_rates(df, days=730):
+    """How often each selection happens in this league (recent seasons): the yardstick for 'is this pick informative?'."""
+    try:
+        r = df[df.Date >= df.Date.max() - pd.Timedelta(days=days)]
+        if len(r) < 60:
+            r = df
+        hg = r.FTHG.to_numpy(float)
+        ag = r.FTAG.to_numpy(float)
+    except Exception:
+        return {}
+    ok = ~(np.isnan(hg) | np.isnan(ag))
+    hg, ag = hg[ok], ag[ok]
+    if len(hg) < 30:
+        return {}
+    t = hg + ag
+    rates = {"1": hg > ag, "X": hg == ag, "2": hg < ag, "1X": hg >= ag, "X2": hg <= ag, "12": hg != ag,
+             "Over 1.5": t > 1, "Over 2.5": t > 2, "Under 2.5": t < 3, "Under 3.5": t < 4,
+             "BTTS Yes": (hg > 0) & (ag > 0), "BTTS No": (hg == 0) | (ag == 0)}
+    return {k: float(v.mean()) for k, v in rates.items()}
+
+
+def _sel_sd(f, n_draws=160):
+    """Uncertainty of each selection's probability caused by the limited data behind the two goal rates.
+    The rates are re-drawn n_draws times (log-normal, wider when a team has few recent matches) and the
+    spread of every selection's probability is measured. Deterministic per fixture."""
+    model = f["b"]["model"]
+    n_eff = max(5.0, float(min(f.get("nh") or 0, f.get("na") or 0)))
+    sd_log = float(min(0.5, 1.2 / np.sqrt(1.4 * n_eff)))
+    rng = np.random.default_rng(int(f["id"]) + 11)
+    e1 = np.exp(rng.normal(0.0, sd_log, n_draws))
+    e2 = np.exp(rng.normal(0.0, sd_log, n_draws))
+    mk = masks(MAX_G + 1)
+    acc = {k: [] for k in SEL}
+    for a_, b_ in zip(e1, e2):
+        m = score_matrix(f["lam"] * a_, f["mu"] * b_, model["rho"])
+        for k in SEL:
+            acc[k].append(float(m[mk[k]].sum()))
+    return {k: float(np.std(v)) for k, v in acc.items()}
+
+
+def top3_for(f, allowed=None, min_p=0.5, min_fair=1.15, base=None, sd=None):
+    """The three best picks of one match, one per market family (result / goals / both-teams-to-score) so they never
+    contradict or duplicate each other. Score = stress-tested probability + half the edge over the league's usual rate."""
+    allowed = list(allowed) if allowed else list(SEL)
+    base = base if base is not None else _base_rates(f["b"]["df"])
+    sd = sd if sd is not None else _sel_sd(f)
+    cands = []
+    for s in f["sels"]:
+        k = s["sel"]
+        if k not in allowed or s["p"] < min_p or s["fair"] < min_fair:
+            continue
+        rk = risk_report(f, s)
+        sd_k = float(sd.get(k, 0.0))
+        lb = max(0.0, s["p"] - 0.84 * sd_k - rk["extra"] / 100.0)
+        br = base.get(k)
+        edge = (s["p"] - br) if br is not None else 0.0
+        cands.append({**s, "family": SEL_FAMILY[k], "lb": lb, "base": br, "edge": edge, "sd": sd_k, "risk": rk,
+                      "score": lb + 0.5 * edge})
+    cands.sort(key=lambda c: -c["score"])
+    picks, fams = [], set()
+    for c in cands:
+        if c["family"] in fams:
+            continue
+        picks.append(c)
+        fams.add(c["family"])
+        if len(picks) == 3:
+            break
+    joint = naive = None
+    if len(picks) >= 2:
+        mk = masks(f["m"].shape[0])
+        mask = np.ones(f["m"].shape, dtype=bool)
+        for c in picks:
+            mask &= mk[c["sel"]]
+        joint = float(f["m"][mask].sum())
+        naive = float(np.prod([c["p"] for c in picks]))
+    return {"picks": picks, "joint": joint, "naive": naive, "n_cands": len(cands)}
+
+
+def top3_reasons(f, c):
+    """Three or four plain reasons, with numbers, for one pick."""
+    out = []
+    if c["base"] is not None:
+        out.append(LX(f"Model {c['p'] * 100:.0f}% vs {c['base'] * 100:.0f}% typical in this league ({c['edge'] * 100:+.0f} pts)",
+                      f"النموذج {c['p'] * 100:.0f}% مقابل {c['base'] * 100:.0f}% المعتاد في هذا الدوري ({c['edge'] * 100:+.0f} نقطة)"))
+    i, j, _ = f["tops"][0]
+    out.append(LX(f"Expected goals {f['lam']:.2f}-{f['mu']:.2f}; most likely score {i}-{j}",
+                  f"الأهداف المتوقعة {f['lam']:.2f}-{f['mu']:.2f}؛ النتيجة الأرجح {i}-{j}"))
+    ag = agreement(f, c)
+    if ag == "all agree":
+        out.append(LX("All result sources (model, Elo, market) agree", "كل مصادر النتيجة (النموذج وElo والسوق) متفقة"))
+    elif ag == "split":
+        out.append(LX("The result sources disagree: treat with care", "مصادر النتيجة مختلفة: تعامل معه بحذر"))
+    else:
+        out.append(LX("Goal markets come from the score model only (no second source)",
+                      "أسواق الأهداف تأتي من نموذج النتيجة فقط (لا يوجد مصدر ثانٍ)"))
+    rk = c["risk"]
+    why = "; ".join(rk["why"]) if rk["why"] else LX("no warning signs", "لا توجد علامات تحذير")
+    out.append(LX(f"Stress-tested {c['lb'] * 100:.0f}% | risk {rk['risk']:.0f}% ({rk['label']}): {why}",
+                  f"بعد اختبار الضغط {c['lb'] * 100:.0f}% | الخطر {rk['risk']:.0f}% ({tr(rk['label'])}): {tr(why)}"))
+    if not f.get("calibrated"):
+        out.append(LX("This league is not calibrated yet, so the percentages are less reliable",
+                      "هذا الدوري لم تتم معايرته بعد، فالنسب أقل موثوقية"))
+    return out
+
+
+def save_top3_picks(items):
+    """Store the top-3 picks so the Track record tab can grade them (flagged top3=1)."""
+    today = dt.date.today().isoformat()
+    for f, t in items:
+        if f["kickoff"] and f["kickoff"] < today:
+            continue
+        for c in t["picks"]:
+            try:
+                rk_ = c["risk"]
+                ag_ = agreement(f, c)
+                vd_, gr_, rs_ = verdict(rk_, ag_, f), confidence(f, c, rk_, ag_)[1], float(rk_["risk"])
+            except Exception:
+                vd_, gr_, ag_, rs_ = None, None, None, None
+            db_exec("INSERT OR REPLACE INTO picks(fixture_id,sel,p,created,verdict,grade,agree,risk,top3) "
+                    "VALUES(?,?,?,?,?,?,?,?,1)",
+                    (f["id"], c["sel"], float(c["p"]), dt.datetime.now().isoformat(), vd_, gr_, ag_, rs_))
+
+
+def render_top3(fxs, allowed):
+    st.markdown("#### " + LX("🏅 Top 3 picks per match", "🏅 أفضل 3 اختيارات لكل مباراة"))
+    st.caption(LX("For every match the engine scores every market and keeps the best one from each family "
+                  "(result, goals, both teams to score), so the three picks never contradict each other. "
+                  "Score = probability after stress-testing (data uncertainty + risk penalties) plus half of the "
+                  "edge over how often that outcome usually happens in the league, so trivial picks rank low.",
+                  "المحرك بيقيّم كل سوق لكل مباراة وبيختار أفضل اختيار من كل عائلة (النتيجة، الأهداف، "
+                  "تسجيل الفريقين) فمش هيتعارضوا مع بعض. الدرجة = الاحتمال بعد اختبار الضغط (عدم يقين البيانات + "
+                  "عقوبات الخطر) زائد نصف الفرق عن المعدل المعتاد في الدوري، فالاختيارات التافهة بتتأخر."))
+    c = st.columns(2)
+    mp = c[0].slider(LX("Minimum probability %", "أقل احتمال %"), 40, 85, 55, 1, key="t3_p") / 100
+    mf = c[1].slider(LX("Minimum fair odds (skips trivial picks)", "أقل أودز عادل (لتخطي الاختيارات التافهة)"),
+                     1.05, 2.0, 1.15, 0.01, key="t3_o")
+    items, failed = [], 0
+    for f in fxs:
+        try:
+            items.append((f, top3_for(f, allowed, mp, mf)))
+        except Exception:
+            failed += 1
+    if failed:
+        st.caption(LX(f"{failed} match(es) could not be scored.", f"تعذّر تقييم {failed} مباراة."))
+    if not items:
+        return
+    try:
+        save_top3_picks(items)
+    except Exception:
+        pass
+    rows = []
+    for f, t in items:
+        row = {LX("League", "الدوري"): f["league"], LX("Match", "المباراة"): f"{f['home']} vs {f['away']}"}
+        for n in range(3):
+            row[LX(f"Pick {n + 1}", f"الاختيار {n + 1}")] = (
+                f"{_sel_name(t['picks'][n]['sel'])} {t['picks'][n]['p'] * 100:.0f}% ({t['picks'][n]['lb'] * 100:.0f}%)"
+                if n < len(t["picks"]) else "-")
+        row[LX("All together %", "الكل معًا %")] = round(t["joint"] * 100, 1) if t["joint"] is not None else None
+        rows.append(row)
+    st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+    st.caption(LX("Each pick shows the model % and, in brackets, the stress-tested %. 'All together' is the exact "
+                  "chance that all of that match's picks hit at once, read from the score matrix (not a simple "
+                  "multiplication). Nothing here is a guarantee: a 70% pick still misses 3 times in 10.",
+                  "كل اختيار بيعرض نسبة النموذج وبين القوسين النسبة بعد اختبار الضغط. 'الكل معًا' هو الاحتمال "
+                  "الدقيق إن كل اختيارات المباراة تنجح مع بعض، مأخوذ من مصفوفة النتائج (مش ضرب بسيط). مفيش ضمان: "
+                  "اختيار 70% بيفشل 3 مرات من كل 10."))
+    labels = [f"{f['league']} | {f['home']} vs {f['away']} | {f['kickoff']}" for f, _ in items]
+    pick_lbl = st.selectbox(LX("Why these picks? Choose a match", "ليه الاختيارات دي؟ اختر مباراة"), labels, key="t3_detail")
+    f, t = items[labels.index(pick_lbl)]
+    if not t["picks"]:
+        st.info(LX("No market passes the filters for this match. Lower the minimum probability or fair odds.",
+                   "مفيش سوق بيعدّي الفلاتر في المباراة دي. قلّل أقل احتمال أو أقل أودز عادل."))
+        return
+    for n, cpk in enumerate(t["picks"], 1):
+        st.markdown(f"**{n}. {_sel_name(cpk['sel'])}** - {cpk['p'] * 100:.0f}% "
+                    f"({LX('stress-tested', 'بعد اختبار الضغط')} {cpk['lb'] * 100:.0f}%)")
+        for line in top3_reasons(f, cpk):
+            st.markdown(f"- {line}")
+    if t["joint"] is not None:
+        m3 = st.columns(2)
+        m3[0].metric(LX("Chance all picks hit together", "احتمال نجاح كل الاختيارات معًا"), f"{t['joint'] * 100:.1f}%")
+        m3[1].metric(LX("If they were independent", "لو كانت مستقلة"), f"{t['naive'] * 100:.1f}%")
+# ===== end TOP-3 =====
+
+
 def ui_assistant(years, half_life, wx_user, fuse_on):
     st.markdown("#### 🤖 Smart research assistant")
     st.caption("The model knows results, not news. Pick a free option below to look for injuries, suspensions and "
@@ -4161,7 +4357,7 @@ def ui_assistant(years, half_life, wx_user, fuse_on):
 
 def ui_track(years, half_life, wx_user, fuse_on):
     st.markdown("#### Track record")
-    pk = db_read("SELECT p.fixture_id, p.sel, p.p, p.verdict, p.grade, p.agree, f.league, f.home, f.away, f.kickoff FROM picks p "
+    pk = db_read("SELECT p.fixture_id, p.sel, p.p, p.verdict, p.grade, p.agree, p.top3, f.league, f.home, f.away, f.kickoff FROM picks p "
                  "JOIN fixtures f ON f.id = p.fixture_id")
     if pk.empty:
         st.info("Nothing yet. Picks are saved automatically when you open the Analysis tab for upcoming matches.")
@@ -4198,7 +4394,8 @@ def ui_track(years, half_life, wx_user, fuse_on):
         rows.append({"Date": r.kickoff, "Match": f"{r.home} vs {r.away}", "Pick": r.sel, "Model %": round(r.p * 100, 1),
                      "Result": "pending" if res is None else f"{res[0]}-{res[1]}",
                      "Hit": None if res is None else sel_hit(r.sel, *res), "_p": r.p,
-                     "_v": r.verdict, "_g": r.grade, "_a": r.agree})
+                     "_v": r.verdict, "_g": r.grade, "_a": r.agree,
+                     "_t": ("Top-3" if (r.top3 == 1) else None)})
     t = pd.DataFrame(rows).sort_values("Date", ascending=False)
     g = t[t.Hit.notna()].copy()
     pend = pk.merge(t[t.Result == "pending"][["Date", "Match"]].assign(k=1), how="inner",
@@ -4239,7 +4436,7 @@ def ui_track(years, half_life, wx_user, fuse_on):
         st.dataframe(cal.rename(columns={"Hit_rate": "Hit rate %", "Model": "Model %"}), use_container_width=True)
     if not g.empty and g["_v"].notna().any():
         parts = []
-        for col, nm in (("_v", "Verdict"), ("_g", "Grade"), ("_a", "Sources")):
+        for col, nm in (("_v", "Verdict"), ("_g", "Grade"), ("_a", "Sources"), ("_t", LX("Top-3 picks", "اختيارات أفضل 3")), ("Pick", LX("Market", "السوق"))):
             h = g[g[col].notna()].groupby(col).agg(Picks=("Hit", "size"), Hit=("Hit", "mean"), Model=("_p", "mean"))
             for k, x in h.iterrows():
                 parts.append({"Group": nm, "Value": k, "Picks": int(x.Picks), "Hit rate %": round(x.Hit * 100, 1),
@@ -4250,7 +4447,7 @@ def ui_track(years, half_life, wx_user, fuse_on):
                            "**نسبة النجاح الفعلية لكل فئة** (اختبار هل 'قوي' أو التصنيف A أو 'كل المصادر متفقة' "
                            "تعني فعلًا أمانًا أكثر؛ تحتاج بضع عشرات من الاختيارات المحسوبة لتعني شيئًا)"))
             st.dataframe(pd.DataFrame(parts), hide_index=True, use_container_width=True)
-    st.dataframe(t.drop(columns=["_p", "_v", "_g", "_a"]), hide_index=True, use_container_width=True)
+    st.dataframe(t.drop(columns=["_p", "_v", "_g", "_a", "_t"]), hide_index=True, use_container_width=True)
 
 
 def ui_data(years, half_life, wx_user, fuse_on):
