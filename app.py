@@ -827,7 +827,7 @@ def apply_language_style():
         pass
 
 
-APP_VERSION = "v14"
+APP_VERSION = "v15"
 MAX_G = 8
 RIDGE = 0.05
 FD = "https://www.football-data.co.uk"
@@ -2764,7 +2764,7 @@ def espn_slug(league):
 
 
 # ---------- database ----------
-def _con():
+def _con_raw():
     con = sqlite3.connect(DB_PATH, timeout=10)
     con.execute("CREATE TABLE IF NOT EXISTS fixtures(id INTEGER PRIMARY KEY AUTOINCREMENT, league TEXT, home TEXT, "
                 "away TEXT, kickoff TEXT, neutral INTEGER DEFAULT 0, o1 REAL, ox REAL, o2 REAL, "
@@ -2786,12 +2786,42 @@ def _con():
         con.execute("DELETE FROM league_calib")
         con.execute("INSERT INTO app_flags VALUES('dc_intercept_v13')")
         con.commit()
-    for _c in ("verdict TEXT", "grade TEXT", "agree TEXT", "risk REAL", "top3 INTEGER"):
+    for _c in ("verdict TEXT", "grade TEXT", "agree TEXT", "risk REAL", "top3 INTEGER", "clarity REAL"):
         try:
             con.execute(f"ALTER TABLE picks ADD COLUMN {_c}")
         except sqlite3.OperationalError:
             pass
     return con
+
+
+@st.cache_resource(show_spinner=False)
+def _schema_once(path):
+    c = _con_raw()
+    c.close()
+    return True
+
+
+def _con():
+    """A connection; the tables are checked/created once per run of the app, not on every query."""
+    if not os.path.exists(DB_PATH) or os.path.getsize(DB_PATH) == 0:
+        try:
+            _schema_once.clear()
+        except Exception:
+            pass
+    _schema_once(os.path.abspath(DB_PATH))
+    return sqlite3.connect(DB_PATH, timeout=10)
+
+
+def db_many(sql, rows):
+    """Many writes in one connection and one commit (one disk sync instead of one per row)."""
+    if not rows:
+        return
+    con = _con()
+    try:
+        with con:
+            con.executemany(sql, rows)
+    finally:
+        con.close()
 
 
 def db_read(sql, params=()):
@@ -3577,6 +3607,7 @@ def top_legs(fxs, allowed, min_p, min_fair):
 def save_picks(fxs, allowed, min_p, min_fair):
     """Remember the pre-match picks so they can be graded later. Never overwrites a match that already kicked off."""
     today = dt.date.today().isoformat()
+    batch = []
     for f in fxs:
         if f["kickoff"] and f["kickoff"] < today:
             continue
@@ -3593,8 +3624,8 @@ def save_picks(fxs, allowed, min_p, min_fair):
                 vd_, gr_, rs_ = verdict(rk_, ag_, f), confidence(f, pk_, rk_, ag_)[1], float(rk_["risk"])
             except Exception:
                 vd_, gr_, ag_, rs_ = None, None, None, None
-            db_exec("INSERT OR REPLACE INTO picks(fixture_id,sel,p,created,verdict,grade,agree,risk) VALUES(?,?,?,?,?,?,?,?)",
-                    (f["id"], k, float(p), dt.datetime.now().isoformat(), vd_, gr_, ag_, rs_))
+            batch.append((f["id"], k, float(p), dt.datetime.now().isoformat(), vd_, gr_, ag_, rs_))
+    db_many("INSERT OR REPLACE INTO picks(fixture_id,sel,p,created,verdict,grade,agree,risk) VALUES(?,?,?,?,?,?,?,?)", batch)
 
 
 # ---------- free news headlines (no key needed) ----------
@@ -3906,7 +3937,8 @@ def ui_analysis(years, half_life, wx_user, fuse_on):
                   "الثقة % = احتمال الاختيار بعد خصم عقوبات الخطر، مطروحًا منها أي إفراط في الثقة أظهرته معايرة هذا "
                   "الدوري (و5 إذا انقسمت المصادر). التصنيف A = 80%+ مع اتفاق المصادر وبيانات كافية، B = 68%+، C = الباقي. "
                   "الركنيات المتوقعة: انظر تبويب الركنيات."))
-    render_top3(fxs, allowed)
+    t3_items = render_top3(fxs, allowed)
+    render_clarity(fxs, t3_items)
     legs = top_legs(fxs, allowed, min_p, min_fair)
     for l in legs:
         l["risk"] = risk_report(fxs[l["fi"]], l)
@@ -4028,7 +4060,7 @@ def ui_analysis(years, half_life, wx_user, fuse_on):
         col.markdown(f"**{tm}**: form {' '.join(d5.Res)} | {d5.GF.sum()} scored, {d5.GA.sum()} conceded | "
                      + (f"{rs} days since last match" + (" ⚠️ short rest" if rs <= 3 else "") if rs is not None else ""))
     sub = st.tabs(["🎯 Correct score", "🛡️ Double chance", "⚖️ Handicap", "⏱️ Halves", "⚽ Goals & BTTS",
-                   LX("🚩 Corners", "🚩 الركنيات")])
+                   LX("🚩 Corners", "🚩 الركنيات"), LX("📝 Match report", "📝 تقرير المباراة")])
     with sub[0]:
         render_correct_score(f["m"], f["home"], f["away"])
     with sub[1]:
@@ -4041,6 +4073,8 @@ def ui_analysis(years, half_life, wx_user, fuse_on):
         render_goals(f["m"], f["lam"], f["mu"], f["home"], f["away"])
     with sub[5]:
         render_corners_board(f)
+    with sub[6]:
+        render_match_report(f)
 
 
 # ======================= TOP-3 PICKS PER MATCH (v14) =======================
@@ -4084,13 +4118,19 @@ def _sel_sd(f, n_draws=160):
     rng = np.random.default_rng(int(f["id"]) + 11)
     e1 = np.exp(rng.normal(0.0, sd_log, n_draws))
     e2 = np.exp(rng.normal(0.0, sd_log, n_draws))
+    lam_d, mu_d, rho = f["lam"] * e1, f["mu"] * e2, model["rho"]
+    g_ = np.arange(MAX_G + 1)
+    pa = poisson.pmf(g_[None, :], lam_d[:, None])
+    pb = poisson.pmf(g_[None, :], mu_d[:, None])
+    M = pa[:, :, None] * pb[:, None, :]
+    M[:, 0, 0] *= 1 - lam_d * mu_d * rho
+    M[:, 0, 1] *= 1 + lam_d * rho
+    M[:, 1, 0] *= 1 + mu_d * rho
+    M[:, 1, 1] *= 1 - rho
+    M = np.clip(M, 0, None)
+    M /= M.sum(axis=(1, 2), keepdims=True)
     mk = masks(MAX_G + 1)
-    acc = {k: [] for k in SEL}
-    for a_, b_ in zip(e1, e2):
-        m = score_matrix(f["lam"] * a_, f["mu"] * b_, model["rho"])
-        for k in SEL:
-            acc[k].append(float(m[mk[k]].sum()))
-    return {k: float(np.std(v)) for k, v in acc.items()}
+    return {k: float(np.std(M[:, mk[k]].sum(axis=1))) for k in SEL}
 
 
 def top3_for(f, allowed=None, min_p=0.5, min_fair=1.15, base=None, sd=None):
@@ -4161,6 +4201,7 @@ def top3_reasons(f, c):
 def save_top3_picks(items):
     """Store the top-3 picks so the Track record tab can grade them (flagged top3=1)."""
     today = dt.date.today().isoformat()
+    batch = []
     for f, t in items:
         if f["kickoff"] and f["kickoff"] < today:
             continue
@@ -4171,9 +4212,9 @@ def save_top3_picks(items):
                 vd_, gr_, rs_ = verdict(rk_, ag_, f), confidence(f, c, rk_, ag_)[1], float(rk_["risk"])
             except Exception:
                 vd_, gr_, ag_, rs_ = None, None, None, None
-            db_exec("INSERT OR REPLACE INTO picks(fixture_id,sel,p,created,verdict,grade,agree,risk,top3) "
-                    "VALUES(?,?,?,?,?,?,?,?,1)",
-                    (f["id"], c["sel"], float(c["p"]), dt.datetime.now().isoformat(), vd_, gr_, ag_, rs_))
+            batch.append((f["id"], c["sel"], float(c["p"]), dt.datetime.now().isoformat(), vd_, gr_, ag_, rs_))
+    db_many("INSERT OR REPLACE INTO picks(fixture_id,sel,p,created,verdict,grade,agree,risk,top3) "
+            "VALUES(?,?,?,?,?,?,?,?,1)", batch)
 
 
 def render_top3(fxs, allowed):
@@ -4189,16 +4230,18 @@ def render_top3(fxs, allowed):
     mp = c[0].slider(LX("Minimum probability %", "أقل احتمال %"), 40, 85, 55, 1, key="t3_p") / 100
     mf = c[1].slider(LX("Minimum fair odds (skips trivial picks)", "أقل أودز عادل (لتخطي الاختيارات التافهة)"),
                      1.05, 2.0, 1.15, 0.01, key="t3_o")
-    items, failed = [], 0
+    items, failed, bases = [], 0, {}
     for f in fxs:
         try:
-            items.append((f, top3_for(f, allowed, mp, mf)))
+            if f["league"] not in bases:
+                bases[f["league"]] = _base_rates(f["b"]["df"])
+            items.append((f, top3_for(f, allowed, mp, mf, base=bases[f["league"]])))
         except Exception:
             failed += 1
     if failed:
         st.caption(LX(f"{failed} match(es) could not be scored.", f"تعذّر تقييم {failed} مباراة."))
     if not items:
-        return
+        return []
     try:
         save_top3_picks(items)
     except Exception:
@@ -4225,7 +4268,7 @@ def render_top3(fxs, allowed):
     if not t["picks"]:
         st.info(LX("No market passes the filters for this match. Lower the minimum probability or fair odds.",
                    "مفيش سوق بيعدّي الفلاتر في المباراة دي. قلّل أقل احتمال أو أقل أودز عادل."))
-        return
+        return items
     for n, cpk in enumerate(t["picks"], 1):
         st.markdown(f"**{n}. {_sel_name(cpk['sel'])}** - {cpk['p'] * 100:.0f}% "
                     f"({LX('stress-tested', 'بعد اختبار الضغط')} {cpk['lb'] * 100:.0f}%)")
@@ -4235,7 +4278,340 @@ def render_top3(fxs, allowed):
         m3 = st.columns(2)
         m3[0].metric(LX("Chance all picks hit together", "احتمال نجاح كل الاختيارات معًا"), f"{t['joint'] * 100:.1f}%")
         m3[1].metric(LX("If they were independent", "لو كانت مستقلة"), f"{t['naive'] * 100:.1f}%")
+    return items
 # ===== end TOP-3 =====
+
+
+# ======================= MATCH REPORT, SCENARIO, ANALOGS, CLARITY (v15) =======================
+def _clip(x, lo=0.0, hi=1.0):
+    return float(min(hi, max(lo, x)))
+
+
+def team_report(f, team):
+    """Last-10 report for one team: record, goals, form measured against what the model expected from each opponent,
+    finishing/defensive luck (only when real xG or shots-xG exists), and the league-relative attack/defence level."""
+    b = f["b"]
+    df, model = b["df"], b["model"]
+    has_xg = not str(b.get("xg", "")).startswith("not available")
+    d_all = df[(df.HomeTeam == team) | (df.AwayTeam == team)]
+    d = d_all.tail(10)
+    if d.empty:
+        return None
+    rows = []
+    for r in d.itertuples():
+        home = r.HomeTeam == team
+        gf, ga = (float(r.FTHG), float(r.FTAG)) if home else (float(r.FTAG), float(r.FTHG))
+        xf, xa = ((getattr(r, "XGH", np.nan), getattr(r, "XGA", np.nan)) if home
+                  else (getattr(r, "XGA", np.nan), getattr(r, "XGH", np.nan)))
+        eg = ea = np.nan
+        if r.HomeTeam in model["idx"] and r.AwayTeam in model["idx"]:
+            l_, u_ = lambdas(model, r.HomeTeam, r.AwayTeam, bool(getattr(r, "Neutral", 0)))
+            eg, ea = (l_, u_) if home else (u_, l_)
+        rows.append((gf, ga, float(xf) if pd.notna(xf) else np.nan, float(xa) if pd.notna(xa) else np.nan, eg, ea))
+    a = np.array(rows, dtype=float)
+    gf, ga, xf, xa, eg, ea = (a[:, i] for i in range(6))
+    w, dr = int((gf > ga).sum()), int((gf == ga).sum())
+    n = len(a)
+    ppg = float((3 * w + dr) / n)
+    base = d_all.iloc[:-10].tail(20)
+    ppg_base = None
+    if len(base) >= 10:
+        pts = []
+        for r in base.itertuples():
+            g1, g2 = (r.FTHG, r.FTAG) if r.HomeTeam == team else (r.FTAG, r.FTHG)
+            pts.append(3 if g1 > g2 else 1 if g1 == g2 else 0)
+        ppg_base = float(np.mean(pts))
+    recent = df[df.Date >= df.Date.max() - pd.Timedelta(days=365)]
+    lg_avg = float((recent.FTHG.mean() + recent.FTAG.mean()) / 2) if len(recent) >= 30 else float((df.FTHG.mean() + df.FTAG.mean()) / 2)
+    out = {"n": n, "w": w, "d": dr, "l": n - w - dr, "ppg": ppg, "ppg_base": ppg_base, "gf": float(gf.mean()), "ga": float(ga.mean()),
+           "cs": float((ga == 0).mean() * 100), "fts": float((gf == 0).mean() * 100),
+           "att_idx": float(gf.mean() / lg_avg) if lg_avg > 0 else None,
+           "def_idx": float(ga.mean() / lg_avg) if lg_avg > 0 else None,
+           "form": "".join("W" if x > y else "D" if x == y else "L" for x, y in zip(gf, ga)),
+           "perf_att": None, "perf_def": None, "luck_att": None, "luck_def": None, "has_xg": has_xg}
+    if np.isfinite(eg).sum() >= 5:
+        k = np.isfinite(eg) & np.isfinite(ea)
+        out["perf_att"] = float((gf[k] - eg[k]).mean())
+        out["perf_def"] = float((ea[k] - ga[k]).mean())     # positive = conceded fewer than expected
+    if has_xg and np.isfinite(xf).sum() >= 5:
+        k = np.isfinite(xf) & np.isfinite(xa)
+        out["luck_att"] = float((gf[k] - xf[k]).mean())
+        out["luck_def"] = float((xa[k] - ga[k]).mean())
+        out["xgf"], out["xga"] = float(xf[k].mean()), float(xa[k].mean())
+    return out
+
+
+def _perf_label(v, lo=0.25):
+    if v is None:
+        return "-"
+    return LX("above expectation", "فوق المتوقع") if v > lo else LX("below expectation", "تحت المتوقع") if v < -lo else LX("as expected", "حسب المتوقع")
+
+
+def match_scenario(f):
+    """The most likely story of the match, read from the score matrix (not a prediction of certainty)."""
+    m = f["m"]
+    ph, pdw, pa = (float(x) for x in outcome_probs(m))
+    n = m.shape[0]
+    i, j = np.indices((n, n))
+    tot_e = float(((i + j) * m).sum())
+    p00 = float(m[0, 0])
+    lam, mu = f["lam"], f["mu"]
+    s = max(lam + mu, 1e-9)
+    first_h, first_a = (1 - p00) * lam / s, (1 - p00) * mu / s
+
+    def best(mask):
+        mm = np.where(mask, m, 0.0)
+        a, b_ = np.unravel_index(int(np.argmax(mm)), mm.shape)
+        return int(a), int(b_)
+    cls = [("home", ph, best(i > j)), ("draw", pdw, best(i == j)), ("away", pa, best(i < j))]
+    cls.sort(key=lambda c: -c[1])
+    big_h, big_a = float(m[(i - j) >= 2].sum()), float(m[(j - i) >= 2].sum())
+    if abs(ph - pa) >= 0.35:
+        kind = "one_home" if ph > pa else "one_away"
+    elif tot_e >= 3.0:
+        kind = "open"
+    elif tot_e <= 2.2:
+        kind = "tight"
+    else:
+        kind = "balanced"
+    return {"main": cls[0], "alt": cls[1], "kind": kind, "tot": tot_e, "p00": p00, "first_h": first_h, "first_a": first_a,
+            "big_h": big_h, "big_a": big_a, "btts": float(m[1:, 1:].sum()), "over25": float(m[(i + j) > 2].sum())}
+
+
+def scenario_text(f, sc):
+    h, a = f["home"], f["away"]
+    kinds = {"one_home": (f"A one-sided match in favour of {h}", f"مباراة غير متكافئة لصالح {h}"),
+             "one_away": (f"A one-sided match in favour of {a}", f"مباراة غير متكافئة لصالح {a}"),
+             "open": ("An open match with chances at both ends", "مباراة مفتوحة وفرص عند الطرفين"),
+             "tight": ("A tight, low-scoring match", "مباراة مغلقة قليلة الأهداف"),
+             "balanced": ("A balanced match", "مباراة متوازنة")}
+    en_k, ar_k = kinds[sc["kind"]]
+    names = {"home": (f"{h} win", f"فوز {h}"), "draw": ("a draw", "تعادل"), "away": (f"{a} win", f"فوز {a}")}
+    c1, c2 = sc["main"], sc["alt"]
+    first = (h, sc["first_h"]) if sc["first_h"] >= sc["first_a"] else (a, sc["first_a"])
+    en = (f"{en_k}. Most likely: {names[c1[0]][0]}, best score {c1[2][0]}-{c1[2][1]} ({c1[1] * 100:.0f}% for the result). "
+          f"{first[0]} is slightly more likely to score first ({first[1] * 100:.0f}%); no goals at all {sc['p00'] * 100:.0f}%. "
+          f"Expected total goals {sc['tot']:.1f}, both teams score {sc['btts'] * 100:.0f}%. "
+          f"Alternative: {names[c2[0]][0]}, best score {c2[2][0]}-{c2[2][1]} ({c2[1] * 100:.0f}%).")
+    ar = (f"{ar_k}. الأرجح: {names[c1[0]][1]}، وأفضل نتيجة {c1[2][0]}-{c1[2][1]} (احتمال النتيجة {c1[1] * 100:.0f}%). "
+          f"{first[0]} أرجح قليلًا أن يسجل أولًا ({first[1] * 100:.0f}%)، وعدم وجود أهداف إطلاقًا {sc['p00'] * 100:.0f}%. "
+          f"إجمالي الأهداف المتوقع {sc['tot']:.1f}، وتسجيل الفريقين {sc['btts'] * 100:.0f}%. "
+          f"السيناريو البديل: {names[c2[0]][1]}، وأفضل نتيجة {c2[2][0]}-{c2[2][1]} ({c2[1] * 100:.0f}%).")
+    return LX(en, ar)
+
+
+def analog_matches(f, k=40, years=3):
+    """Past matches of this league whose goal expectations were closest to this match's, and what happened in them."""
+    b = f["b"]
+    df, model = b["df"], b["model"]
+    d = df[df.Date >= df.Date.max() - pd.Timedelta(days=365 * years)]
+    d = d[d.HomeTeam.isin(model["idx"]) & d.AwayTeam.isin(model["idx"])]
+    if len(d) < 3 * k:
+        return None
+    hi = d.HomeTeam.map(model["idx"]).to_numpy()
+    ai = d.AwayTeam.map(model["idx"]).to_numpy()
+    att, dfn = np.asarray(model["att"]), np.asarray(model["dfn"])
+    neu = d.Neutral.to_numpy(float) if "Neutral" in d.columns else np.zeros(len(d))
+    c0 = model.get("c", 0.0)
+    lam_h = np.exp(c0 + att[hi] + dfn[ai] + model["home"] * (1 - neu))
+    mu_h = np.exp(c0 + att[ai] + dfn[hi])
+    dist = np.hypot(lam_h - f["lam"], mu_h - f["mu"])
+    pos = np.argsort(dist)[:k]
+    s = d.iloc[pos]
+    hg, ag = s.FTHG.to_numpy(float), s.FTAG.to_numpy(float)
+    sc = pd.Series([f"{int(x)}-{int(y)}" for x, y in zip(hg, ag)]).value_counts()
+    return {"k": len(s), "home": float((hg > ag).mean()), "draw": float((hg == ag).mean()), "away": float((hg < ag).mean()),
+            "over25": float(((hg + ag) > 2).mean()), "btts": float(((hg > 0) & (ag > 0)).mean()),
+            "goals": float((hg + ag).mean()), "common": [(str(i), int(c)) for i, c in sc.head(3).items()],
+            "radius": float(dist[pos].max())}
+
+
+def market_gap(f):
+    """Where the final 1X2 differs most from the de-vigged market price (None when no odds were given)."""
+    mk = f["sources"].get("Market")
+    if mk is None:
+        return None
+    mine = np.array([float(x) for x in outcome_probs(f["m"])])
+    diff = mine - np.asarray(mk, dtype=float)
+    i = int(np.argmax(np.abs(diff)))
+    return {"side": ("1", "X", "2")[i], "gap": float(diff[i]), "flag": bool(abs(diff[i]) >= 0.08)}
+
+
+def match_clarity(f):
+    """0-100 score of how clear a match is: how concentrated the 1X2 forecast is, whether the sources agree, how much
+    recent data and calibration stand behind it, and whether special circumstances add noise. The weights are a
+    judgement call; the Track record tab measures whether Clear matches really hit more often."""
+    P = {s["sel"]: s["p"] for s in f["sels"]}
+    conc = _clip((max(P["1"], P["X"], P["2"]) - 0.34) / 0.42)
+    agree = 0.6 if len(f["sources"]) < 2 else 1 - _clip(f["spread"] / 0.20)
+    data = {"A": 1.0, "B": 0.6, "C": 0.2}.get(f["grade"], 0.2)
+    cal = 1.0 if f.get("calibrated") else 0.3
+    flags = 0
+    flags += any(r is not None and r <= 3 for r in f["rest"])
+    flags += any(c is not None and c >= 4 for c in f.get("cong", (None, None)))
+    flags += f["adj"] != (1.0, 1.0)
+    au = f.get("auto")
+    flags += bool(au and (abs(au["mh"] - 1) > 0.005 or abs(au["ma"] - 1) > 0.005))
+    ctx = 1 - _clip(flags / 3.0)
+    score = 100 * (0.40 * conc + 0.20 * agree + 0.15 * data + 0.10 * cal + 0.15 * ctx)
+    mg = market_gap(f)
+    if mg and mg["flag"]:
+        score -= 8
+    return float(min(100.0, max(0.0, score)))
+
+
+def clarity_label(x):
+    if x is None or (isinstance(x, float) and np.isnan(x)):
+        return None
+    return LX("Clear", "واضحة") if x >= 65 else LX("Medium", "متوسطة") if x >= 45 else LX("Unclear", "غامضة")
+
+
+def save_clarity(fxs):
+    today = dt.date.today().isoformat()
+    batch = []
+    for f in fxs:
+        if f["kickoff"] and f["kickoff"] < today:
+            continue
+        try:
+            batch.append((match_clarity(f), int(f["id"])))
+        except Exception:
+            pass
+    db_many("UPDATE picks SET clarity=? WHERE fixture_id=?", batch)
+
+
+def render_match_report(f):
+    h, a = f["home"], f["away"]
+    st.markdown("#### " + LX("📝 Match report", "📝 تقرير المباراة"))
+    cols = st.columns(2)
+    for col, tm, side in zip(cols, (h, a), ("home", "away")):
+        with col:
+            st.markdown(f"**{tm}**")
+            try:
+                tr_ = team_report(f, tm)
+            except Exception:
+                tr_ = None
+            if not tr_:
+                st.write(LX("No recent data for this team.", "لا توجد بيانات حديثة لهذا الفريق."))
+                continue
+            st.caption(LX(f"Last {tr_['n']} matches: {tr_['form']} ({tr_['w']}W {tr_['d']}D {tr_['l']}L)",
+                          f"آخر {tr_['n']} مباريات: {tr_['form']} ({tr_['w']} فوز {tr_['d']} تعادل {tr_['l']} خسارة)"))
+            c = st.columns(3)
+            c[0].metric(LX("Points / match", "نقاط / مباراة"), f"{tr_['ppg']:.2f}",
+                        (f"{tr_['ppg'] - tr_['ppg_base']:+.2f} " + LX("vs before", "عن قبلها")) if tr_["ppg_base"] is not None else None)
+            c[1].metric(LX("Goals for", "أهداف له"), f"{tr_['gf']:.2f}")
+            c[2].metric(LX("Goals against", "أهداف عليه"), f"{tr_['ga']:.2f}")
+            lines = []
+            if tr_["att_idx"] is not None:
+                lines.append(LX(f"Attack level {tr_['att_idx']:.2f}x the league average, defence {tr_['def_idx']:.2f}x conceded (lower is better)",
+                                f"مستوى الهجوم {tr_['att_idx']:.2f} ضعف متوسط الدوري، والدفاع {tr_['def_idx']:.2f} ضعف ما يستقبله المتوسط (الأقل أفضل)"))
+            lines.append(LX(f"Clean sheets {tr_['cs']:.0f}% | failed to score {tr_['fts']:.0f}%",
+                            f"شباك نظيفة {tr_['cs']:.0f}% | مباريات بلا تسجيل {tr_['fts']:.0f}%"))
+            if tr_["perf_att"] is not None:
+                lines.append(LX(f"Real form (against each opponent's strength): attack {_perf_label(tr_['perf_att'])} ({tr_['perf_att']:+.2f}), "
+                                f"defence {_perf_label(tr_['perf_def'])} ({tr_['perf_def']:+.2f})",
+                                f"الفورمة الحقيقية (حسب قوة كل خصم): الهجوم {_perf_label(tr_['perf_att'])} ({tr_['perf_att']:+.2f})، "
+                                f"الدفاع {_perf_label(tr_['perf_def'])} ({tr_['perf_def']:+.2f})"))
+            if tr_["luck_att"] is not None:
+                lines.append(LX(f"Luck check: scored {tr_['luck_att']:+.2f} goals per match vs its xG ({tr_['xgf']:.2f}); "
+                                f"conceded {-tr_['luck_def']:+.2f} vs xG against ({tr_['xga']:.2f}). Large gaps tend to shrink over time.",
+                                f"فحص الحظ: سجّل {tr_['luck_att']:+.2f} هدف/مباراة عن الـ xG ({tr_['xgf']:.2f})؛ واستقبل "
+                                f"{-tr_['luck_def']:+.2f} عن الـ xG عليه ({tr_['xga']:.2f}). الفروق الكبيرة تميل للانكماش مع الوقت."))
+            for ln in lines:
+                st.markdown(f"- {ln}")
+            ab = []
+            au = f.get("auto")
+            if au:
+                ab = au["ctx"].get(side, {}).get("absences", []) or []
+            if ab:
+                st.markdown("**" + LX("Absences", "الغيابات") + "**")
+                st.dataframe(pd.DataFrame([{LX("Player", "اللاعب"): x.get("name"), LX("Position", "المركز"): x.get("pos"),
+                                            LX("Status", "الحالة"): x.get("status"),
+                                            LX("Chance of playing %", "فرصة اللعب %"): x.get("chance")} for x in ab]),
+                             hide_index=True, use_container_width=True)
+            else:
+                st.caption(LX("No absences found in the feed (the free feed covers the Premier League officially; other "
+                              "leagues need the keys or manual notes).",
+                              "لا غيابات في الخلاصة (الخلاصة المجانية تغطي الدوري الإنجليزي رسميًا؛ باقي الدوريات تحتاج المفاتيح أو ملاحظات يدوية)."))
+    st.markdown("**" + LX("Likely scenario", "السيناريو المرجّح") + "**")
+    try:
+        st.info(scenario_text(f, match_scenario(f)))
+    except Exception:
+        st.caption(LX("The scenario could not be built for this match.", "تعذّر بناء السيناريو لهذه المباراة."))
+    mg = market_gap(f)
+    if mg and mg["flag"]:
+        side = {"1": h, "X": LX("the draw", "التعادل"), "2": a}[mg["side"]]
+        st.warning(LX(f"The model and the market differ by {abs(mg['gap']) * 100:.0f} points on {side} "
+                      f"(model {'higher' if mg['gap'] > 0 else 'lower'}). Check the news before trusting either.",
+                      f"النموذج والسوق مختلفان بفارق {abs(mg['gap']) * 100:.0f} نقطة في {side} "
+                      f"(النموذج {'أعلى' if mg['gap'] > 0 else 'أقل'}). راجع الأخبار قبل الوثوق بأي منهما."))
+    try:
+        an = analog_matches(f)
+    except Exception:
+        an = None
+    st.markdown("**" + LX("Similar past matches", "مباريات سابقة مشابهة") + "**")
+    if not an:
+        st.caption(LX("Not enough history to find similar matches.", "لا يوجد تاريخ كافٍ لإيجاد مباريات مشابهة."))
+    else:
+        P = {s["sel"]: s["p"] for s in f["sels"]}
+        st.dataframe(pd.DataFrame([
+            {LX("Source", "المصدر"): LX("Model", "النموذج"), LX("Home %", "مضيف %"): round(P["1"] * 100), LX("Draw %", "تعادل %"): round(P["X"] * 100),
+             LX("Away %", "ضيف %"): round(P["2"] * 100), LX("Over 2.5 %", "أكثر من 2.5 %"): round(P["Over 2.5"] * 100),
+             LX("Both score %", "تسجيل الفريقين %"): round(P["BTTS Yes"] * 100)},
+            {LX("Source", "المصدر"): LX(f"{an['k']} similar matches", f"{an['k']} مباراة مشابهة"), LX("Home %", "مضيف %"): round(an["home"] * 100),
+             LX("Draw %", "تعادل %"): round(an["draw"] * 100), LX("Away %", "ضيف %"): round(an["away"] * 100),
+             LX("Over 2.5 %", "أكثر من 2.5 %"): round(an["over25"] * 100), LX("Both score %", "تسجيل الفريقين %"): round(an["btts"] * 100)}]),
+            hide_index=True, use_container_width=True)
+        st.caption(LX(f"Matches from the last 3 years of this league with the closest expected goals. Average goals {an['goals']:.2f}; "
+                      f"most common scores: " + ", ".join(f"{s} ({c})" for s, c in an["common"]) +
+                      ". Large gaps against the model are a reason to look closer, not a correction.",
+                      f"مباريات آخر 3 سنوات في هذا الدوري بأقرب أهداف متوقعة. متوسط الأهداف {an['goals']:.2f}؛ "
+                      f"أكثر النتائج تكرارًا: " + "، ".join(f"{s} ({c})" for s, c in an["common"]) +
+                      ". الفرق الكبير عن النموذج سبب للتدقيق أكثر، مش تصحيحًا."))
+
+
+def render_clarity(fxs, t3_items=None):
+    st.markdown("#### " + LX("🔍 Clearest matches", "🔍 المباريات الأوضح"))
+    st.caption(LX("Clarity (0-100) mixes how concentrated the result forecast is, whether the sources agree, how much recent "
+                  "data and calibration stand behind it, and whether short rest, fixture pile-ups, absences or manual "
+                  "adjustments add noise. A big gap between model and market lowers it. The weights are a judgement; "
+                  "the Track record tab shows whether Clear matches really hit more often. Unclear means: skip it.",
+                  "الوضوح (0-100) بيجمع تركّز توقّع النتيجة، واتفاق المصادر، وكمية البيانات الحديثة والمعايرة، "
+                  "وهل قلة الراحة أو تزاحم المباريات أو الغيابات أو التعديلات اليدوية بتضيف تشويش. وفرق كبير بين النموذج "
+                  "والسوق بيخفضه. الأوزان تقدير شخصي؛ تبويب سجل التوقعات بيوضح هل المباريات الواضحة بتنجح أكتر فعلًا. "
+                  "غامضة = تجاهلها."))
+    t3 = {f["id"]: t for f, t in (t3_items or [])}
+    rows = []
+    for f in fxs:
+        try:
+            cl = match_clarity(f)
+            P = {s["sel"]: s["p"] for s in f["sels"]}
+            fav = max(("1", "X", "2"), key=lambda k: P[k])
+            favn = {"1": f["home"], "X": LX("Draw", "تعادل"), "2": f["away"]}[fav]
+            mg = market_gap(f)
+            tp = (t3.get(f["id"]) or {}).get("picks") or []
+            rows.append({LX("League", "الدوري"): f["league"], LX("Match", "المباراة"): f"{f['home']} vs {f['away']}",
+                         LX("Clarity", "الوضوح"): round(cl), LX("Class", "التصنيف"): clarity_label(cl),
+                         LX("Favourite", "المرجّح"): f"{favn} {P[fav] * 100:.0f}%",
+                         LX("Best pick", "أفضل اختيار"): f"{_sel_name(tp[0]['sel'])} {tp[0]['p'] * 100:.0f}%" if tp else "-",
+                         LX("Model vs market", "النموذج مقابل السوق"):
+                             (LX("big gap", "فرق كبير") if mg["flag"] else LX("close", "متقاربان")) if mg else "-"})
+        except Exception:
+            continue
+    if not rows:
+        return
+    rows.sort(key=lambda r: -r[LX("Clarity", "الوضوح")])
+    st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+    n_clear = sum(1 for r in rows if r[LX("Clarity", "الوضوح")] >= 65)
+    if n_clear == 0:
+        st.warning(LX("No match is clear enough today. Skipping is a valid decision.",
+                      "مفيش مباراة واضحة كفاية النهارده. التجاهل قرار سليم."))
+    else:
+        st.success(LX(f"{n_clear} of {len(rows)} matches are Clear.", f"{n_clear} من {len(rows)} مباراة واضحة."))
+    try:
+        save_clarity(fxs)
+    except Exception:
+        pass
+# ===== end MATCH REPORT =====
 
 
 def ui_assistant(years, half_life, wx_user, fuse_on):
@@ -4357,7 +4733,7 @@ def ui_assistant(years, half_life, wx_user, fuse_on):
 
 def ui_track(years, half_life, wx_user, fuse_on):
     st.markdown("#### Track record")
-    pk = db_read("SELECT p.fixture_id, p.sel, p.p, p.verdict, p.grade, p.agree, p.top3, f.league, f.home, f.away, f.kickoff FROM picks p "
+    pk = db_read("SELECT p.fixture_id, p.sel, p.p, p.verdict, p.grade, p.agree, p.top3, p.clarity, f.league, f.home, f.away, f.kickoff FROM picks p "
                  "JOIN fixtures f ON f.id = p.fixture_id")
     if pk.empty:
         st.info("Nothing yet. Picks are saved automatically when you open the Analysis tab for upcoming matches.")
@@ -4395,7 +4771,8 @@ def ui_track(years, half_life, wx_user, fuse_on):
                      "Result": "pending" if res is None else f"{res[0]}-{res[1]}",
                      "Hit": None if res is None else sel_hit(r.sel, *res), "_p": r.p,
                      "_v": r.verdict, "_g": r.grade, "_a": r.agree,
-                     "_t": ("Top-3" if (r.top3 == 1) else None)})
+                     "_t": ("Top-3" if (r.top3 == 1) else None),
+                     "_c": clarity_label(r.clarity if pd.notna(r.clarity) else None)})
     t = pd.DataFrame(rows).sort_values("Date", ascending=False)
     g = t[t.Hit.notna()].copy()
     pend = pk.merge(t[t.Result == "pending"][["Date", "Match"]].assign(k=1), how="inner",
@@ -4436,7 +4813,7 @@ def ui_track(years, half_life, wx_user, fuse_on):
         st.dataframe(cal.rename(columns={"Hit_rate": "Hit rate %", "Model": "Model %"}), use_container_width=True)
     if not g.empty and g["_v"].notna().any():
         parts = []
-        for col, nm in (("_v", "Verdict"), ("_g", "Grade"), ("_a", "Sources"), ("_t", LX("Top-3 picks", "اختيارات أفضل 3")), ("Pick", LX("Market", "السوق"))):
+        for col, nm in (("_v", "Verdict"), ("_g", "Grade"), ("_a", "Sources"), ("_t", LX("Top-3 picks", "اختيارات أفضل 3")), ("_c", LX("Match clarity", "وضوح المباراة")), ("Pick", LX("Market", "السوق"))):
             h = g[g[col].notna()].groupby(col).agg(Picks=("Hit", "size"), Hit=("Hit", "mean"), Model=("_p", "mean"))
             for k, x in h.iterrows():
                 parts.append({"Group": nm, "Value": k, "Picks": int(x.Picks), "Hit rate %": round(x.Hit * 100, 1),
@@ -4447,7 +4824,7 @@ def ui_track(years, half_life, wx_user, fuse_on):
                            "**نسبة النجاح الفعلية لكل فئة** (اختبار هل 'قوي' أو التصنيف A أو 'كل المصادر متفقة' "
                            "تعني فعلًا أمانًا أكثر؛ تحتاج بضع عشرات من الاختيارات المحسوبة لتعني شيئًا)"))
             st.dataframe(pd.DataFrame(parts), hide_index=True, use_container_width=True)
-    st.dataframe(t.drop(columns=["_p", "_v", "_g", "_a", "_t"]), hide_index=True, use_container_width=True)
+    st.dataframe(t.drop(columns=["_p", "_v", "_g", "_a", "_t", "_c"]), hide_index=True, use_container_width=True)
 
 
 def ui_data(years, half_life, wx_user, fuse_on):
